@@ -346,7 +346,7 @@ class Simulation:
         if not (plan.channel or {}).get('operations'):
             t.front=None;self.relocation_pending=None;self.base_move_wait=''
             t.design_work=t.work_mask
-        t.minimum_surface=float(min(t.reference.min(),t.target.min()))
+        t.minimum_surface=float(min(t.reference.min(),t.target.min(),t.height.min()))
         t._clearance_surface=max(float(t.reference.max()),float(t.dump_cap.max()),float(t.height.max()),float(t.target.max()))
         if self.config.georeference and self.config.georeference.get('channel'):
             if (plan.channel or {}).get('project_id')!=self.config.georeference['channel']['project_id']:

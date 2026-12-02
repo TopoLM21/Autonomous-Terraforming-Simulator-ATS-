@@ -160,6 +160,7 @@ class GroundMachine:
     expose_target: tuple | None = None
     side_bucket: bool = False
     site_search_stage: int = 0
+    stationary_budget: dict | None = None
 
     @property
     def dimensions_m(self):return self.body_dimensions_m or ((6.,3.,3.) if self.kind=='excavator' else (7.,2.8,3.2))
@@ -303,15 +304,19 @@ class ConventionalFleet:
         """Same support law for routing and on-demand reports about a failed pose."""
         t=self.terrain;x,y=map(float,point[:2]);side=t.cell*t.height.shape[0]
         if min(x,y)<radius+t.cell/2 or max(x,y)>side-radius-t.cell/2:return 'габарит машины выходит за карту'
-        patch=t.patch(x,y,radius+t.cell/2);xx=t.x[patch]-x;yy=t.y[patch]-y
-        footprint=xx*xx+yy*yy<=(radius+t.cell*.71)**2
-        if not np.any(footprint):return 'нет ячеек опоры под машиной'
-        if np.any(self._marine_mask()[patch]&footprint):return 'вода под габаритом машины'
-        heights=t.height[patch];z=t.sample(x,y);distance=np.maximum(np.hypot(xx,yy),t.cell/2)
-        # Full circumscribed support footprint, including every contained fine cell.
-        if np.any((np.abs(heights-z)>.2*distance+.12)&footprint):return 'слишком большой перепад от центра до края опоры'
-        if heights.shape[0]>1 and np.any((np.abs(np.diff(heights,axis=0))>.2*t.cell+.12)&footprint[:-1]&footprint[1:]):return 'ступень между ячейками под машиной'
-        if heights.shape[1]>1 and np.any((np.abs(np.diff(heights,axis=1))>.2*t.cell+.12)&footprint[:,:-1]&footprint[:,1:]):return 'ступень между ячейками под машиной'
+        patch=t.patch(x,y,radius+t.cell/2)
+        water=self._marine_mask()[patch];heights=t.height[patch]
+        # The disk contains the centre sample even on a cell corner (.71 cell).
+        # If its entire bounding box is dry and spans <= 12 cm vertically,
+        # every original support and adjacent-cell grade inequality holds.
+        if np.any(water) or np.ptp(heights)>.12:
+            xx=t.x[patch]-x;yy=t.y[patch]-y
+            footprint=xx*xx+yy*yy<=(radius+t.cell*.71)**2
+            if np.any(water&footprint):return 'вода под габаритом машины'
+            z=t.sample(x,y);distance=np.maximum(np.hypot(xx,yy),t.cell/2)
+            if np.any((np.abs(heights-z)>.2*distance+.12)&footprint):return 'слишком большой перепад от центра до края опоры'
+            if heights.shape[0]>1 and np.any((np.abs(np.diff(heights,axis=0))>.2*t.cell+.12)&footprint[:-1]&footprint[1:]):return 'ступень между ячейками под машиной'
+            if heights.shape[1]>1 and np.any((np.abs(np.diff(heights,axis=1))>.2*t.cell+.12)&footprint[:,:-1]&footprint[:,1:]):return 'ступень между ячейками под машиной'
         bounds=(x-radius,y-radius,x+radius,y+radius)
         for left,bottom,right,top,clearance,label in self._ground_obstacles(bounds,radius,machine,ignore_vehicles,describe=describe):
             dx=max(left-x,0.,x-right);dy=max(bottom-y,0.,y-top)
@@ -507,7 +512,7 @@ class ConventionalFleet:
             if not shift['active'] or shift['seconds_left']<duration:
                 m.reason='Недостаточно времени на рейс и возвращение до обеда / конца смены';m.retry_route_at=self.sim.time+30;return False
             if m.fuel_l<fuel:m.reason='Недостаточно топлива на рейс, возврат и резерв';m.retry_route_at=self.sim.time+30;return False
-        m.budget_cache=None;m.retry_route_at=0.
+        m.budget_cache=None;m.stationary_budget=None;m.retry_route_at=0.
         self._set_drive_path(m,path)
         m.destination=tuple(destination[:2]);m.after_drive=after;m.state='DRIVING';m.reason=''
         if after!='PARKED':
@@ -597,18 +602,9 @@ class ConventionalFleet:
             if m.kind=='truck' and m.state=='WAIT_LOAD' and m.cargo_kg<=1e-9:m.load_started=self.sim.time
             return
         if self.sim.time<m.retry_route_at:m.waiting_seconds+=1;return
-        if m.route_bounds is None or m.route_token!=self.terrain.route_token(m.route_bounds):
-            # A changed block can be behind the truck or off the road. The
-            # saved waypoints may also include a detour outside a new A* box.
-            details=[]
-            for a,b in zip([m.position[:2],*m.path[:-1]],m.path):
-                if not self.segment_safe(a,b,m.radius,m,reason=details):
-                    if not self._recover_drive(m,details):
-                        m.retry_route_at=self.sim.time+30
-                    m.waiting_seconds+=1
-                    return
-            self._set_drive_path(m,m.path)
-            if not m.path:return self._move(m)
+        # Keep the assigned waypoints. Edits far ahead can settle again by the
+        # time the machine arrives. The entire swept footprint of this second's
+        # actual motion is checked below, including current moving obstacles.
         destination=np.asarray(m.path[0]);delta=destination-m.position[:2];length=float(np.linalg.norm(delta))
         next_point=m.position[:2]+delta*min(1.,self._speed(m)/max(length,1e-9))
         details=[] if self.sim.time>=m.next_plan_at else None
@@ -835,14 +831,18 @@ class ConventionalFleet:
             else:
                 if truck is None:e.cooperative_search_cursor=0
         if plan is None:return None
+        return plan if self._truck_can_withdraw(plan) else None
+
+    def _truck_can_withdraw(self,plan):
         vehicle=next((m for m in self.machines if m.id==plan['truck_id']),None)
         needed=(plan['truck_seconds']+15)*self.config.truck_drive_l_h/3600+self._tank(vehicle)*self.config.fuel_reserve_fraction if vehicle else math.inf
-        return plan if vehicle is not None and vehicle.fuel_l>=needed else None
+        return vehicle is not None and vehicle.fuel_l>=needed
 
     def _return_budget(self,m,extra_s=0.):
         started=self.route_calculations
         plan=self._cached_cooperative_return(m) if m.kind=='excavator' else None
         if plan is None and m.kind=='excavator':plan=self._checked_cooperative_hint(m)
+        if plan is not None and not self._truck_can_withdraw(plan):plan=None
         path=self._home_route(m) if plan is None else None
         if path is None and m.kind=='excavator':plan=self._cooperative_return(m,max_routes=max(0,8-(self.route_calculations-started)))
         rate=max(self.config.excavator_work_l_h,self.config.idle_l_h) if m.kind=='excavator' else self.config.truck_drive_l_h
@@ -854,6 +854,35 @@ class ConventionalFleet:
         seconds=self._path_length(m,path)/self._speed(m)+extra_s+15
         fuel=seconds*rate/3600+self._tank(m)*self.config.fuel_reserve_fraction
         return seconds,fuel,path
+
+    def _can_continue_shift(self,m,seconds_left,*,commit=False):
+        """Check the return reserve while waiting, and live before moving soil."""
+        c=self.config
+        budget=m.stationary_budget
+        # This estimate only covers time spent at the same position. It cannot
+        # authorize a bucket, tip or drive. Recheck sooner when either margin
+        # is approaching its limit, including the next 30 seconds of fuel.
+        interval=30.
+        fuel_margin=interval*max(c.excavator_work_l_h,c.truck_drive_l_h,c.idle_l_h)/3600
+        if (not commit and budget is not None and 0<=self.sim.time-budget['time']<interval and
+                tuple(m.position)==budget['position'] and tuple(m.home)==budget['home'] and
+                seconds_left>budget['seconds']+interval and m.fuel_l>budget['fuel']+fuel_margin):
+            return True
+        result=self._return_budget(m,c.bucket_cycle_s if m.kind=='excavator' else 60.)
+        if result is None:
+            m.stationary_budget=None
+            yielded=m.kind=='excavator' and self._release_loading_bay(m)
+            m.reason=('Ожидание освобождения однополосного съезда самосвалом' if yielded else 'Нет безопасного выезда на базу')
+            m.retry_route_at=self.sim.time+(5 if yielded else 30)
+            return False
+        seconds,fuel,_=result
+        if seconds_left<=seconds or m.fuel_l<fuel:
+            m.stationary_budget=None
+            self._go_home(m)
+            return False
+        m.stationary_budget=dict(time=self.sim.time,position=tuple(m.position),home=tuple(m.home),seconds=seconds,fuel=fuel)
+        if m.reason in ('Нет безопасного выезда на базу','Ожидание освобождения однополосного съезда самосвалом'):m.reason=''
+        return True
 
     def _retreat_loading_truck(self,e,plan,return_requested=False):
         vehicle=next(m for m in self.machines if m.id==plan['truck_id'])
@@ -1030,11 +1059,21 @@ class ConventionalFleet:
         """One effective floor/support law for selection and actual extraction."""
         t=self.terrain;c=self.config
         grade=np.where(self.ramp_mask[patch],np.maximum(t.target[patch],self.ramp_surface[patch]),t.target[patch])
-        floor=np.maximum(grade,e.position[2]-c.excavator_dig_depth_m)
         allowed=(self.work_mask[patch]&t.dig_mask[patch]).copy()
+        floor=grade
         if c.cut_tolerance_m>0:
-            access=getattr(self,'access_mask',self.ramp_mask)
-            allowed&=(t.height[patch]-grade)>self._cut_threshold(access[patch])
+            access=getattr(self,'access_mask',self.ramp_mask)[patch]
+            # Decide to dig against the nominal design. Only the bottom of
+            # an already needed bite may cross grade, and never under the
+            # running surface or its supporting bank (including its toe).
+            allowed&=(t.height[patch]-grade)>self._cut_threshold(access)
+            floor=np.where(access,grade,grade-c.cut_tolerance_m)
+            if self.ramp.get('model')=='supported_access_v2':
+                floor=np.maximum(floor,self.ramp_surface[patch])
+            else:
+                floor=np.where(self.ramp_mask[patch],grade,floor)
+            floor=np.maximum(floor,t.config.terrain.floor)
+        floor=np.maximum(floor,e.position[2]-c.excavator_dig_depth_m)
         for machine in self.machines:
             distance=np.hypot(t.x[patch]-machine.position[0],t.y[patch]-machine.position[1])
             floor=np.maximum(floor,machine.position[2]-t.dump_slope*np.maximum(distance-machine.radius-.5,0.))
@@ -1440,31 +1479,33 @@ class ConventionalFleet:
         self._terrain_changed()
         return True
 
-    def _cut(self,e,truck):
-        target=self._available_target(e)
-        if target is None:return False
+    def _bucket_limits(self,e,truck,target):
         x,y=target[:2];t=self.terrain;c=self.config
         radius=max(t.cell*.71,.5);patch=t.patch(x,y,radius)
-        # Terrain already supports a per-cell lower surface. Keep every native
-        # project cell and each ramp cell above its own envelope, not merely
-        # above the centre cell's elevation.
         floor,allowed=self._bucket_geometry(e,patch)
-        # The existing floor parameter is local to the bucket footprint.
-        # Leaving protected cells at their current height gives zero removable
-        # volume there, without allocating a mask the size of the whole map.
+        if np.linalg.norm(np.asarray(target[:2])-e.position[:2])>c.excavator_reach_m:
+            allowed[:]=False
         floor=np.where(allowed,floor,t.height[patch])
         available_volume=min(c.bucket_m3,c.truck_body_m3-cargo_volume(truck.cargo_kg,truck.soil,t.config.terrain.density))
         mass_limit=c.truck_payload_kg-truck.cargo_kg
+        return max(0.,mass_limit),max(0.,available_volume),dict(source='conventional',radius=radius,
+                    minimum_height=floor,overcut_m=c.cut_tolerance_m)
+
+    def _cut(self,e,truck,target=None,limits=None):
+        if target is None:target=self._available_target(e)
+        if target is None:return False
+        x,y=target[:2];t=self.terrain
+        mass_limit,available_volume,cut=limits if limits is not None else self._bucket_limits(e,truck,target)
         if min(available_volume,mass_limit)<=1e-9:return False
         if t.soil is not None:
-            load=t.scoop_load(x,y,mass_limit,source='conventional',radius=radius,max_volume=available_volume,minimum_height=floor)
+            load=t.scoop_load(x,y,mass_limit,max_volume=available_volume,**cut)
             mass=load.mass
             if mass>0:
                 if truck.soil is None:truck.soil=SoilLoad.empty(t.soil.profile)
                 truck.soil.add(load);self.extracted_materials+=load.masses
             volume=load.volume
         else:
-            mass=t.scoop(x,y,min(mass_limit,available_volume*t.config.terrain.density),source='conventional',radius=radius,minimum_height=floor)
+            mass=t.scoop(x,y,min(mass_limit,available_volume*t.config.terrain.density),**cut)
             volume=mass/t.config.terrain.density
         if mass>0:
             self._terrain_changed()
@@ -1548,7 +1589,7 @@ class ConventionalFleet:
         self._work_plan_cache=None;self._dump_plan_cache=None;self._dump_cursors={}
         self._cooperative_return_cache=None;self.cooperative_return_hints=None
         for machine in self.machines:
-            machine.route_token=None;machine.budget_cache=None
+            machine.route_token=None;machine.budget_cache=None;machine.stationary_budget=None
             pending=getattr(machine,'pending_relocation',None)
             if pending is not None:
                 # _fleet_preview shallow-copies machines; never mutate the
@@ -1563,7 +1604,8 @@ class ConventionalFleet:
 
     def set_enabled(self,enabled):
         self.enabled=bool(enabled);self.config.enabled=self.enabled
-        for machine in self.machines:machine.retry_route_at=0.
+        for machine in self.machines:
+            machine.retry_route_at=0.;machine.stationary_budget=None
         if not self.enabled:
             for m in self.machines:
                 m.retry_route_at=0.
@@ -1672,42 +1714,27 @@ class ConventionalFleet:
                 continue
             if self.sim.time<m.retry_route_at:
                 m.waiting_seconds+=1;continue
-            # Bound return time/fuel once on work assignment and periodically.
-            if True:
-                budget=self._return_budget(m,c.bucket_cycle_s if m.kind=='excavator' else 60.)
-                if budget is None:
-                    yielded=m.kind=='excavator' and self._release_loading_bay(m)
-                    m.reason=('Ожидание освобождения однополосного съезда самосвалом' if yielded else 'Нет безопасного выезда на базу')
-                    m.retry_route_at=self.sim.time+(5 if yielded else 30);continue
-                if m.reason in ('Нет безопасного выезда на базу','Ожидание освобождения однополосного съезда самосвалом'):m.reason=''
-                seconds,fuel,_=budget
-                if shift['seconds_left']<=seconds or m.fuel_l<fuel:
-                    self._go_home(m);continue
+            if not self._can_continue_shift(m,shift['seconds_left']):continue
             if m.kind=='excavator':
                 if self._work_complete:
                     if not at_home:self._go_home(m)
                     continue
-                loading=any(v.kind=='truck' and (v.state=='WAIT_LOAD' or v.state=='DRIVING' and v.after_drive=='WAIT_LOAD')
-                            for v in self.machines)
                 if (self.ramp.get('model')=='supported_access_v2' and m.target is not None and m.expose_target is None
                         and self.sim.time>=m.next_advance_at):
                     incoming=any(v.kind=='truck' and v.state=='DRIVING' and v.after_drive=='WAIT_LOAD' for v in self.machines)
-                    at_bay=any(v.kind=='truck' and v.state=='WAIT_LOAD' and
-                               np.linalg.norm(v.position[:2]-m.position[:2])<=self._loading_distance(v)+.5 for v in self.machines)
-                    weak_loading=at_bay and not incoming and m.timer<=1e-9 and self.target_yield(m)<c.bucket_m3*.15
-                    if not loading or weak_loading:
+                    waiting=[v for v in self.machines if v.kind=='truck' and v.state=='WAIT_LOAD']
+                    at_bay=any(np.linalg.norm(v.position[:2]-m.position[:2])<=self._loading_distance(v)+.5 for v in waiting)
+                    if not incoming and (not waiting or (at_bay and m.timer<=1e-9)):
                         m.next_advance_at=self.sim.time+60
-                        if weak_loading:
-                            # A waiting truck must not pin the excavator to
-                            # tiny scraps forever. Only a materially better
-                            # focused stance may interrupt a loading batch.
-                            moved=self._choose_excavator_site(m,productive_only=True)
-                        else:
-                            # Keep the existing road-opening/downward advance
-                            # while the truck is away hauling.
-                            obstructed=self._obstructed_access_target(m)
-                            moved=self._choose_excavator_site(m,advance_only=obstructed is None,expose=obstructed)
-                        if moved:m.next_plan_at=0.;continue
+                        # Keep serving this road section while useful bucket
+                        # loads are in reach, including while trucks haul.
+                        if self.target_yield(m)<c.bucket_m3*.15:
+                            if at_bay:
+                                moved=self._choose_excavator_site(m,productive_only=True)
+                            else:
+                                obstructed=self._obstructed_access_target(m)
+                                moved=self._choose_excavator_site(m,advance_only=obstructed is None,expose=obstructed)
+                            if moved:m.next_plan_at=0.;continue
                 if m.state=='PARKED' or m.target is None:
                     if self.sim.time<m.next_plan_at:continue
                     if not self._choose_excavator_site(m):
@@ -1715,11 +1742,12 @@ class ConventionalFleet:
                         continue
                 if m.state=='DRIVING':continue
                 truck=next((v for v in self.machines if v.kind=='truck' and v.state=='WAIT_LOAD' and
+                            self.sim.time>=v.retry_route_at and
                             np.linalg.norm(v.position[:2]-m.position[:2])<=self._loading_distance(v)+.5),None)
                 if truck is None:m.state='WAIT_TRUCK';m.waiting_seconds+=1;continue
-                if c.cut_tolerance_m>0 and m.timer==0 and self.target_yield(m,m.target)<=1e-12:
-                    # A previous bite or intervening slump can finish this
-                    # footprint. Replan before spending another bucket cycle.
+                if m.timer==0:
+                    # Select one productive reachable bite per bucket cycle.
+                    # Its final depth and exposed material are checked live.
                     m.target=self._available_target(m)
                     if m.target is None:continue
                 if not self._burn(m,True):continue
@@ -1727,11 +1755,16 @@ class ConventionalFleet:
                 factor=1.
                 # All material factors are >= 1. Until the base cycle elapses
                 # no bucket can finish, even if the exposed mixture changes.
-                if m.timer>=c.bucket_cycle_s and self.terrain.soil is not None and m.target is not None:
-                    load=self.terrain.preview_load(*m.target[:2],c.truck_payload_kg,source='conventional',radius=max(.5,self.terrain.cell*.71),max_volume=c.bucket_m3)
+                limits=None
+                if m.timer>=c.bucket_cycle_s and self.terrain.soil is not None:
+                    limits=self._bucket_limits(m,truck,m.target)
+                    mass_limit,available_volume,cut=limits
+                    load=self.terrain.preview_load(*m.target[:2],mass_limit,max_volume=available_volume,**cut)
                     factor=max(1.,load.factor)
                 if m.timer>=c.bucket_cycle_s*factor:
-                    m.timer=0.;cut=self._cut(m,truck)
+                    if not self._can_continue_shift(m,shift['seconds_left'],commit=True):continue
+                    if not self._can_continue_shift(truck,shift['seconds_left'],commit=True):continue
+                    m.timer=0.;cut=self._cut(m,truck,m.target,limits)
                     body=cargo_volume(truck.cargo_kg,truck.soil,self.terrain.config.terrain.density)
                     full=truck.cargo_kg>=c.truck_payload_kg*.9 or body>=c.truck_body_m3*.9
                     if full or not cut:
@@ -1769,6 +1802,7 @@ class ConventionalFleet:
                     if not self._burn(m):continue
                     m.timer-=1
                     if m.timer<=0:
+                        if not self._can_continue_shift(m,shift['seconds_left'],commit=True):continue
                         if not self._unload(m):
                             if self._dump_point(m) is None:m.retry_route_at=self.sim.time+30
         if self._work_complete and not self.carried_mass_kg:

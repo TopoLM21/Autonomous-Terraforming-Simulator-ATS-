@@ -218,7 +218,7 @@ class SharedSite:
         for key in ('target','segment_labels','excavation','fill_mask','bottom','core_mask','_dig_mask','_cut_indices','_fill_indices'):setattr(t,key,getattr(candidate,key))
         t.revision+=1;t.initial_excavation=t.remaining;t.design_work=t.work_mask
         t.config.plan=deepcopy(plan)
-        t.minimum_surface=float(min(t.reference.min(),t.target.min()));t._clearance_surface=max(float(t.reference.max()),float(t.dump_cap.max()),float(t.height.max()),float(t.target.max()))
+        t.minimum_surface=float(min(t.reference.min(),t.target.min(),t.height.min()));t._clearance_surface=max(float(t.reference.max()),float(t.dump_cap.max()),float(t.height.max()),float(t.target.max()))
         initial=t.height.tolist()
         for u in self.project.units:
             s=u.simulation;s.config.plan=deepcopy(plan);s.config.initial_height=initial

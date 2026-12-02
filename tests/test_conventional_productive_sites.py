@@ -53,6 +53,31 @@ def test_support_sized_road_band_uses_bulk_soil_without_moving_the_machine():
     balanced(s,f)
 
 
+@pytest.mark.parametrize('has_bulk', [True, False])
+def test_waiting_for_truck_keeps_productive_stance_and_exposes_depleted_front(has_bulk):
+    s, f = prepared_lip(clear_front_only=has_bulk)
+    excavator, truck = f.machines
+    initial_position = excavator.position.copy()
+    initial_yield = f.target_yield(excavator)
+    assert truck.state == 'PARKED'
+    assert f._obstructed_access_target(excavator) is not None
+    assert (initial_yield >= f.config.bucket_m3 * .15) == has_bulk
+
+    for _ in range(150):
+        s.step()
+        if truck.cargo_kg:
+            break
+    assert truck.cargo_kg > 0
+    if has_bulk:
+        np.testing.assert_array_equal(excavator.position, initial_position)
+        assert excavator.distance_m == 0
+        assert truck.cargo_kg == pytest.approx(f.config.bucket_m3 * s.terrain.config.terrain.density)
+    else:
+        assert excavator.distance_m > 0
+        assert truck.cargo_kg > initial_yield * s.terrain.config.terrain.density
+    balanced(s,f)
+
+
 def test_productive_site_prefers_real_bucket_gain_and_drives_a_safe_route():
     s,f=prepared_lip();e=f.excavator;t=s.terrain
     initial=e.position.copy();height=t.height.copy();before=f.excavated_m3

@@ -11,16 +11,17 @@ from tests.test_conventional import balanced, fuel_tanks
 from tests.test_conventional_workspace import workspace_config
 
 
-def small_cut(*, depth=.6, width=.5, tolerance=None, initial=None, road=False, soil=False):
+def small_cut(*, depth=.6, width=.5, tolerance=None, initial=None, road=False, soil=False, bedrock=-10.):
     config = workspace_config()
-    config.terrain.floor = -10.
+    config.terrain.floor = bedrock
+    config.trench.depth = min(config.trench.depth, -bedrock * .5)
     end_x = 42.25 if road else 35.3
     config.plan = PlanConfig([PlanSegment([[35.25, 50.25], [end_x, 50.25]],
                                          width=width, height=-depth)])
     if initial is not None:
         config.initial_height = initial
     if soil:
-        config.soil_profile = SoilProfile.qattara()
+        config.soil_profile = soil if isinstance(soil, SoilProfile) else SoilProfile.qattara()
     sim = Simulation.conventional_only(config)
     ramp_y = 50.25 if road else 58.
     fleet_config = ConventionalConfig(base_x=12., base_y=12., work_rect=(35., 40., 24., 20.),
@@ -56,7 +57,7 @@ def test_repeated_physical_slumping_stops_with_measurable_unexcavated_soil():
 
     fleet, masses, avalanches = run(None)
     assert fleet.config.cut_tolerance_m == .25
-    assert 0 < len(masses) < 5
+    assert len(masses) == 1
     assert any(volume > 0 for volume in avalanches)
     assert 0 < fleet._remaining().max() <= .25
     excavator, truck = fleet.machines
@@ -106,11 +107,61 @@ def test_straddling_bucket_preserves_acceptable_and_out_of_allocation_cells(soil
     assert fleet._cut(excavator, truck)
     changed = np.argwhere(t.height != before)
     assert changed.tolist() == [[row, col]]
-    assert t.height[row, col] == pytest.approx(t.target[row, col])
-    assert fleet.excavated_m3 == pytest.approx(.26 * t.area)
+    assert t.height[row, col] == pytest.approx(t.target[row, col] - .25)
+    assert fleet.excavated_m3 == pytest.approx(.51 * t.area)
+    assert t.minimum_surface <= t.height.min()
     assert fleet.target_yield(excavator) == 0
     assert not fleet._cut(excavator, truck)
     balanced(sim, fleet)
+
+
+@pytest.mark.parametrize('tolerance,expected', [(0.,-.35), (.25,-.45)])
+def test_coarse_bucket_respects_bedrock_and_exact_mode(tolerance,expected):
+    sim,fleet=small_cut(depth=.35,bedrock=-.45,tolerance=tolerance)
+    assert fleet._cut(*fleet.machines)
+    assert sim.terrain.height.min()==pytest.approx(expected)
+    balanced(sim,fleet)
+
+
+def test_ordinary_terrain_pickup_stops_at_design_even_with_lower_reach_limit():
+    from ats.terrain import Terrain
+    sim,_=small_cut(depth=.35)
+    t=Terrain(sim.config)
+    point=(35.25,50.25)
+    before=t.height.copy()
+    with pytest.raises(ValueError,match='Перебор'):
+        t.scoop(*point,10000.,source='cut',radius=.5,minimum_height=-.60,overcut_m=.25)
+    np.testing.assert_array_equal(t.height,before)
+    mass=t.scoop(*point,10000.,source='cut',radius=.5,minimum_height=-.60)
+    assert mass>0
+    assert np.all(t.height>=t.target-1e-12)
+
+
+def test_loaded_bucket_material_preview_matches_bounded_extra_cut():
+    profile=SoilProfile.qattara()
+    profile.thicknesses[0]=.36  # The nominal 35 cm cut would encounter sand alone.
+    sim,fleet=small_cut(depth=.35,soil=profile)
+    excavator,truck=fleet.machines
+    t=sim.terrain
+    # Source the partial load from the project, using the exact-grade terrain
+    # API. The following physical bucket reaches the second material.
+    truck.soil=t.scoop_load(35.25,50.25,16.,source='conventional',radius=.5)
+    truck.cargo_kg=truck.soil.mass
+    fleet.excavated_mass_kg=truck.cargo_kg
+    fleet.excavated_m3=excavator.excavated_m3=truck.soil.volume
+    fleet.extracted_materials+=truck.soil.masses
+    fleet.config.truck_body_m3=truck.soil.volume+.1125
+    target=fleet._available_target(excavator)
+    mass_limit,volume_limit,cut=fleet._bucket_limits(excavator,truck,target)
+    preview=t.preview_load(*target[:2],mass_limit,max_volume=volume_limit,**cut)
+    assert preview.volume==pytest.approx(.1125)
+    assert preview.masses[1]>0 and preview.factor>1.
+    onboard=truck.soil.masses.copy()
+    assert fleet._cut(excavator,truck,target)
+    np.testing.assert_allclose(truck.soil.masses-onboard,preview.masses)
+    assert truck.soil.volume==pytest.approx(fleet.config.truck_body_m3)
+    assert not fleet._cut(excavator,truck)
+    balanced(sim,fleet)
 
 
 def test_traversable_ramp_keeps_its_stricter_finish_and_support_surface():

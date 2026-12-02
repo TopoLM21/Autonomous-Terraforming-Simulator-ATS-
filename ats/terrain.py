@@ -70,7 +70,7 @@ class Terrain:
         self._clearance_surface=max(float(self.reference.max()),float(self.dump_cap.max()),
                                     float(self.height.max()),float(self.target.max()))
         self._clearance_revision=self.revision
-        self.minimum_surface=float(min(self.reference.min(),self.target.min()))
+        self.minimum_surface=float(min(self.reference.min(),self.target.min(),self.height.min()))
         if config.plan is not None and config.plan.channel and config.plan.channel.get('operations'):
             from .workfront import Workfront
             self.front=Workfront(self)
@@ -286,7 +286,7 @@ class Terrain:
         mask = (excess > 0) & ((self.x-x)**2+(self.y-y)**2 <= radius**2)
         return mask, np.where(mask, excess, 0)
 
-    def _available_patch(self,x,y,source,radius):
+    def _available_patch(self,x,y,source,radius,minimum_height=None,overcut_m=0.):
         radius=self.config.terrain.grab_radius if radius is None else radius
         n=self.height.shape[0]
         left=max(0,math.floor((x-radius)/self.cell));right=min(n,math.floor((x+radius)/self.cell)+1)
@@ -305,51 +305,56 @@ class Terrain:
         if source=='cut' and getattr(self,'_conventional_mask',None) is not None:
             from .conventional_integration import cut_exclusion
             footprint &= ~cut_exclusion(self,patch)
-        return patch,np.where(mask[patch]&footprint,np.maximum(self.height[patch]-surface[patch],0),0)
+        floor=surface[patch]
+        if overcut_m:
+            if source!='conventional' or minimum_height is None or not 0.<overcut_m<=.30:
+                raise ValueError('Перебор разрешён для ковша экскаватора с заданным пределом до 30 см')
+            floor=np.maximum(floor-overcut_m,self.config.terrain.floor)
+        if minimum_height is not None:floor=np.maximum(floor,minimum_height)
+        return patch,np.where(mask[patch]&footprint,np.maximum(self.height[patch]-floor,0.),0.)
 
     def available_mass(self,x,y,source='cut',radius=None):
         if self.soil is not None:return self.preview_load(x,y,math.inf,source,radius).mass
         _,excess=self._available_patch(x,y,source,radius)
         return float(excess.sum()*self.area*self.config.terrain.density)
 
-    def _soil_cut(self,x,y,max_mass,source,radius,max_volume,allowed_mask,minimum_height,commit):
+    def _soil_cut(self,x,y,max_mass,source,radius,max_volume,allowed_mask,minimum_height,commit,overcut_m=0.):
         if math.isnan(max_mass) or max_mass<0 or math.isnan(max_volume) or max_volume<0:
             raise ValueError('Неверная вместимость захвата')
         if max_mass==0 or max_volume==0:return SoilLoad.empty(self.soil.profile)
-        patch,excess=self._available_patch(x,y,source,radius)
-        if minimum_height is not None:excess=np.minimum(excess,np.maximum(self.height[patch]-minimum_height,0.))
+        patch,excess=self._available_patch(x,y,source,radius,minimum_height,overcut_m)
         if allowed_mask is not None:excess=np.where(allowed_mask[patch],excess,0.)
         yy,xx=np.mgrid[patch[0],patch[1]];ids=(yy*self.height.shape[0]+xx).ravel()
         removed,load=self.soil.extract(ids,excess.ravel(),max_mass,max_volume,commit)
         if commit and load.mass>0:
             change=removed.reshape(excess.shape);self.height[patch]-=change
+            if overcut_m:self.minimum_surface=min(self.minimum_surface,float(self.height[patch].min()))
             self._relax_dirty[patch]|=change>0;self._mark_dirty(patch,change>0);self.revision+=1
         return load
 
     def preview_load(self,x,y,max_mass,source='cut',radius=None,max_volume=math.inf,
-                     allowed_mask=None,minimum_height=None):
-        return self._soil_cut(x,y,max_mass,source,radius,max_volume,allowed_mask,minimum_height,False)
+                     allowed_mask=None,minimum_height=None,*,overcut_m=0.):
+        return self._soil_cut(x,y,max_mass,source,radius,max_volume,allowed_mask,minimum_height,False,overcut_m)
 
     def scoop_load(self,x,y,max_mass,source='cut',radius=None,max_volume=math.inf,
-                   allowed_mask=None,minimum_height=None):
-        return self._soil_cut(x,y,max_mass,source,radius,max_volume,allowed_mask,minimum_height,True)
+                   allowed_mask=None,minimum_height=None,*,overcut_m=0.):
+        return self._soil_cut(x,y,max_mass,source,radius,max_volume,allowed_mask,minimum_height,True,overcut_m)
 
-    def scoop(self, x, y, max_mass, source="cut", radius=None, allowed_mask=None, minimum_height=None):
+    def scoop(self, x, y, max_mass, source="cut", radius=None, allowed_mask=None, minimum_height=None, *, overcut_m=0.):
         if not math.isfinite(max_mass) or max_mass < 0:
             raise ValueError("Неверная масса захвата")
         if self.soil is not None:
             raise ValueError('Для слоистого грунта используйте scoop_load: груз должен сохранять состав')
-        patch, excess = self._available_patch(x, y, source, radius)
-        if minimum_height is not None:
-            excess=np.minimum(excess,np.maximum(self.height[patch]-minimum_height,0.))
+        patch, excess = self._available_patch(x, y, source, radius,minimum_height,overcut_m)
         if allowed_mask is not None:
             excess=np.where(allowed_mask[patch],excess,0.)
         available = float(excess.sum()*self.area)
         volume = min(max_mass/self.config.terrain.density, available)
         if available <= 0:
             return 0.0
-        # Proportional removal never digs below the design and changes many cells.
+        # Proportional removal respects the physical floor of each bucket cell.
         self.height[patch] -= excess*(volume/available)
+        if overcut_m:self.minimum_surface=min(self.minimum_surface,float(self.height[patch].min()))
         self._relax_dirty[patch] |= excess>0
         self._mark_dirty(patch,excess>0)
         self.revision += 1

@@ -131,7 +131,7 @@ def test_replan_watches_the_new_detour_ground_corridor():
     assert old_token==t.route_token(old_bounds)
 
 
-def test_unrelated_soil_edit_keeps_the_checked_truck_detour_beyond_local_search():
+def test_unrelated_soil_edit_only_checks_next_step_of_detour_beyond_local_search(monkeypatch):
     config=workspace_config()
     config.plan=PlanConfig([PlanSegment([[40.,50.],[52.,50.]],width=8.,height=-.3)])
     axis=(np.arange(config.terrain.n)+.5)*config.terrain.cell_size
@@ -165,12 +165,17 @@ def test_unrelated_soil_edit_keeps_the_checked_truck_detour_beyond_local_search(
     assert all(fleet.segment_safe(a,b,truck.radius,truck)
                for a,b in zip([old_position[:2],*remaining[:-1]],remaining))
     calls=fleet.route_calculations;fuel=truck.fuel_l
+    checks=[]
+    original=fleet.segment_safe
+    def measure(a,b,*args,**kwargs):
+        checks.append(np.linalg.norm(np.asarray(a)[:2]-np.asarray(b)[:2]))
+        return original(a,b,*args,**kwargs)
+    monkeypatch.setattr(fleet,'segment_safe',measure)
     sim.time+=1;fleet._move(truck)
     assert fleet.route_calculations==calls and truck.path==remaining
     assert truck.distance_m>0 and truck.fuel_l<fuel and not truck.reason
     assert np.linalg.norm(truck.position[:2]-old_position[:2])>0
-    assert truck.route_bounds[2]<old_bounds[2] and truck.route_bounds[1]>old_bounds[1]
-    assert truck.route_token==terrain.route_token(truck.route_bounds)
+    assert len(checks)==1 and checks[0]<=fleet._speed(truck)+1e-9
     finish_drive(sim,truck)
     assert truck.state=='PARKED' and fleet.route_calculations==calls
     balanced(sim,fleet)
