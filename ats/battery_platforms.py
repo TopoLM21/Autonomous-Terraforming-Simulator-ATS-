@@ -514,7 +514,7 @@ class BatteryPlatforms:
         self._return_step()
         for id,c in self.carriers.items():
             c.reason=self.site_issues.get(id,'')
-            busy=self.busy(id)
+            busy=c.mode=='PACK' and self.busy(id)
             # An incoming module is first secured at a working receiving port,
             # even if packing was requested during partial commissioning.
             draining=c.mode=='PACK' and busy and min(c.supports,c.apron,c.connection)<1

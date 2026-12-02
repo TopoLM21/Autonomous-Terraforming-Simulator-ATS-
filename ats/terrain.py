@@ -268,7 +268,12 @@ class Terrain:
         if source=='cut' and self.front is not None:
             self.front.update()
             indices=self.front.active_indices
-        else:indices=np.flatnonzero(self.source_excess(source)>1e-12)
+        else:
+            # Keep row-major tie order. Settled stockpile soil can also lie
+            # on dump-mask cells outside the shortlist of deposit targets.
+            indices=np.flatnonzero(self.dump_mask) if source=='stockpile' else self._cut_indices
+            floor=self.reference if source=='stockpile' else self.target
+            indices=indices[self.height.ravel()[indices]-floor.ravel()[indices]>1e-12]
         mask=getattr(self,'_conventional_mask',None)
         if source=='cut' and mask is not None:
             from .conventional_integration import cut_exclusion
@@ -654,12 +659,24 @@ class Terrain:
         return pairs
 
     def relax(self, sweeps=None):
+        from .slopes import legacy, minimum_slope, pair_transfer
+
         t = self.config.terrain
         height = self.height.ravel()
         moved = 0.0
         old_revision=self.revision
         count=t.avalanche_sweeps if sweeps is None else sweeps
         pairs=self._local_pairs(count) if self.config.reference_height is not None or self.soil is not None else self._pairs
+        material_faces = self.soil is not None and not legacy(self.config)
+        if self.soil is None and not legacy(self.config):
+            slope = minimum_slope(self.config)
+            pairs = [(a, b, slope * (limit / self.slope)) for a, b, limit in pairs]
+        if self.config.reference_height is None and self.soil is None and count > 0:
+            # Every neighbour difference is bounded by the full height range.
+            # The first pair is cardinal, with the smallest permitted rise.
+            # Reading the live array also accounts for edits outside dirty bounds.
+            if np.ptp(height) - pairs[0][2] - t.avalanche_epsilon <= 0:
+                pairs = ()
         for _ in range(count):
             sweep_moved = 0.0
             for a, b, limit in pairs:
@@ -669,9 +686,10 @@ class Terrain:
                     a,b=a[near],b[near]
                     if not len(a):continue
                 difference = height[a]-height[b]
-                from .slopes import pair_transfer,legacy
-                if legacy(self.config):required=np.maximum(0.,np.abs(difference)-limit-t.avalanche_epsilon)/2
-                else:required=pair_transfer(self,a,b,limit/self.slope)
+                if material_faces:
+                    required = pair_transfer(self, a, b, limit / self.slope)
+                else:
+                    required = np.maximum(0., np.abs(difference) - limit - t.avalanche_epsilon) / 2
                 active = required>0
                 if self.config.reference_height is not None:
                     # Natural cliffs in the DEM are not freshly disturbed sand.

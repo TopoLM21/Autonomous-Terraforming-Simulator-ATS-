@@ -29,6 +29,21 @@ def low_battery(s,d=None):
     d.charge_requested=True;s.logistics.sync_batteries();return d
 
 
+def test_deployed_battery_carriers_do_not_scan_packing_reservations(monkeypatch):
+    platforms=stationary().logistics.battery_platforms
+    checked=[]
+    def busy(carrier_id):
+        checked.append(carrier_id)
+        return True
+    monkeypatch.setattr(platforms,'busy',busy)
+    platforms.step()
+    assert not checked
+    carrier_id,carrier=next(iter(platforms.carriers.items()))
+    carrier.mode='PACK'
+    platforms.step()
+    assert checked==[carrier_id] and carrier.state=='WAIT_SERVICE'
+
+
 def test_manifest_carries_2550kwh_on_several_real_carriers():
     c=configuration();c.base.equipment.batteries[0].quantity=510
     spec=solve_layout(c);bess=[a for a in spec['platforms'] if a['role']=='BESS']

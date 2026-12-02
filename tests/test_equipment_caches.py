@@ -42,6 +42,38 @@ def test_support_cache_checks_only_changed_local_ground_and_material(monkeypatch
     assert not a.invalid_sections
 
 
+def test_distant_ground_edits_skip_individual_solar_platforms(monkeypatch):
+    from ats.site_ground import rectangle_patch
+    s=solar();w=s.logistics;array=w.solar_array;t=s.terrain
+    assert len(array.sections)>1
+    calls=[]
+    original=array._ground_safe
+    def counted(world,section,*args):
+        calls.append(section.id)
+        return original(world,section,*args)
+    monkeypatch.setattr(array,'_ground_safe',counted)
+    for _ in range(3):
+        t.height[-2,-2]+=.01;t.revision+=1;array.audit(w)
+    assert not calls and not array.invalid_sections
+    q=array.sections[0];row,col=rectangle_patch(t,q.rect)
+    t.height[row.start,col.start]+=1;t.revision+=1;array.audit(w)
+    assert q.id in calls and q.id in array.invalid_sections
+    t.height[row.start,col.start]-=1;t.revision+=1;array.audit(w)
+    assert not array.invalid_sections
+
+
+def test_solar_supports_recheck_when_diesel_vehicle_enters_and_leaves():
+    from types import SimpleNamespace
+    s=solar();w=s.logistics;array=w.solar_array;q=array.sections[0]
+    vehicle=SimpleNamespace(position=np.array([0.,0.,0.]),radius=2.)
+    s.conventional=SimpleNamespace(base_position=np.array([0.,0.,0.]),machines=[vehicle])
+    array.audit(w);assert not array.invalid_sections
+    vehicle.position[:]=array.centre(w,q);array.audit(w)
+    assert q.id in array.invalid_sections
+    vehicle.position[:]=0.;array.audit(w)
+    assert not array.invalid_sections
+
+
 def test_local_protection_and_water_changes_are_not_hidden_by_ground_cache():
     import base64
     from ats.site_ground import rectangle_patch

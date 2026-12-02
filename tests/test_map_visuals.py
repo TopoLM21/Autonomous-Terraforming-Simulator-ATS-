@@ -205,3 +205,44 @@ def test_display_preferences_and_caches_survive_group_roundtrip_and_load(app,tmp
         np.testing.assert_allclose(actual,expected,equal_nan=True)
         assert abs(p.report()['mass_error_kg'])<1e-7 and abs(p.report()['energy_error_j'])<.002
     finally:w.close();app.processEvents()
+
+
+def test_repeated_frames_and_dark_quarters_skip_solar_and_terrain_work(app, monkeypatch):
+    from unittest.mock import Mock
+    import ats.gui as gui
+    import ats.map_visuals as visuals
+
+    config = Config()
+    config.start_hour = 0.
+    config.base.latitude_deg = 31.078
+    w = window(config)
+    try:
+        w.show(); app.processEvents(); w.refresh(True)
+        sky = Mock(wraps=visuals.sky)
+        direction = Mock(wraps=visuals.direction)
+        raster = Mock(wraps=gui.terrain_rgb)
+        monkeypatch.setattr(visuals, 'sky', sky)
+        monkeypatch.setattr(visuals, 'direction', direction)
+        monkeypatch.setattr(gui, 'terrain_rgb', raster)
+        for _ in range(3):
+            w.last_render_wall = -float('inf')
+            w.on_frame(); w.timer.stop()
+        sky.assert_not_called(); direction.assert_not_called(); raster.assert_not_called()
+
+        for seconds in (1., 2., 900., 901.):
+            w.sim.time = seconds
+            w.last_terrain_wall = -float('inf')
+            w.refresh()
+        assert sky.call_count == 4
+        assert direction.call_count <= 1
+        raster.assert_not_called()
+
+        w.drone_lights.setChecked(False); w.day_night.setChecked(False)
+        sky.reset_mock(); direction.reset_mock()
+        w.sim.time = 12 * 3600.
+        w.refresh()
+        sky.assert_not_called(); direction.assert_not_called(); raster.assert_not_called()
+        w.day_night.setChecked(True)
+        sky.assert_called_once(); raster.assert_called_once()
+    finally:
+        w.close(); app.processEvents()

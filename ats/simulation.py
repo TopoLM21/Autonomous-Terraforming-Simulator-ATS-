@@ -8,7 +8,7 @@ from .config import Config, KWH
 from .terrain import Terrain
 from .drone import Drone, DroneState as DS
 from .solar_base import SolarBase
-from .planner import Planner
+from .planner import EnergyCheck, Planner
 from .dust import Dust
 from .traffic import conflicts
 from .equipment import resolve_config,retained_energy,station_offset
@@ -855,7 +855,7 @@ class Simulation:
         if self.shared_site is not None:points+=self.shared_site.reservations(self,'dump')
         return points
 
-    def _choose_trip(self, d, battery=None, unreserved=False, airborne=False):
+    def _choose_trip(self, d, battery=None, unreserved=False, airborne=False, energy_check=None):
         incoming = sum(o.trip.mass for o in self.drones if o is not d and o.trip is not None and o.trip.destination == "fill" and not o.dump_released and o.state not in (DS.RETURN,DS.LANDING))
         if self.terrain.soil is not None:
             incoming=sum(o.trip.volume or 0. for o in self.drones if o is not d and o.trip is not None and o.trip.destination=='fill' and not o.dump_released and o.state not in (DS.RETURN,DS.LANDING))
@@ -866,9 +866,18 @@ class Simulation:
         recovery=(self._waiting_charge_reserve(d,home) if len(self.drones)>len(self.slots)
                   or len(self.drones)>1 and d.slot is None else 0.)
         charge=(d.battery if battery is None else battery)-recovery
-        trip=self.planner.choose(self.terrain,self.base,d,() if unreserved else self._reserved_dig(d),home,() if unreserved else self._reserved_dump(d),0 if unreserved else incoming,charge,d.position if airborne or self.terrain.front is not None else None)
+        trip=self.planner.choose(self.terrain,self.base,d,() if unreserved else self._reserved_dig(d),home,() if unreserved else self._reserved_dump(d),0 if unreserved else incoming,charge,d.position if airborne or self.terrain.front is not None else None,energy_check)
         if trip is not None:trip.energy+=recovery
         return trip
+
+    def _trip_or_needs_charge(self,d,unreserved=False,airborne=False):
+        """Check a full bank only when a candidate failed the energy budget."""
+        energy_check=EnergyCheck()
+        trip=self._choose_trip(d,unreserved=unreserved,airborne=airborne,energy_check=energy_check)
+        if trip is not None or not energy_check.limited or d.battery>=d.config.battery:
+            return trip,False
+        full=self._choose_trip(d,battery=d.config.battery,unreserved=unreserved,airborne=airborne)
+        return None,full is not None
 
     def _request_charge(self, d, reason):
         if not d.charge_requested:
@@ -899,7 +908,7 @@ class Simulation:
         if d.trip is None:
             d.trip = self._choose_trip(d)
         if d.trip is None:
-            if self._choose_trip(d, unreserved=True) is None and self._choose_trip(d, battery=d.config.battery, unreserved=True) is not None:
+            if self._trip_or_needs_charge(d,unreserved=True)[1]:
                 self._request_charge(d, "не хватает энергии на следующий рейс с резервом")
             self.drone_event(d,"ожидает свободного участка выемки","job")
             return
@@ -921,7 +930,7 @@ class Simulation:
             if d.identifier in self.queue:self.queue.remove(d.identifier)
             d.transition(DS.TAKEOFF)
             self.drone_event(d,f"вылет с наземной площадки с зарядом {100*d.battery/d.config.battery:.1f}%")
-        elif self._choose_trip(d, unreserved=True) is None and self._choose_trip(d, battery=d.config.battery, unreserved=True) is not None:
+        elif self._trip_or_needs_charge(d,unreserved=True)[1]:
             self._request_charge(d, "не хватает энергии на рейс с резервом")
             self._enqueue(d)
 
@@ -937,7 +946,7 @@ class Simulation:
                     d.transition(DS.TO_DIG)
                     self.drone_event(d, f"продолжает работу без зарядки: {100*d.battery/d.config.battery:.1f}%")
                     return
-                if self._choose_trip(d, unreserved=True, airborne=True) is None and self._choose_trip(d,battery=d.config.battery,unreserved=True,airborne=True) is not None:
+                if self._trip_or_needs_charge(d,unreserved=True,airborne=True)[1]:
                     self._request_charge(d,"не хватает энергии на следующий рейс с возвращением и резервом")
         d.transition(DS.RETURN)
         self._reserve_return(d)

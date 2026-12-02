@@ -19,6 +19,30 @@ def balanced(s):
     assert abs(r['energy_error_j'])<.002
 
 
+def test_discharge_rating_is_live_between_ticks_and_after_loading(tmp_path):
+    from ats.checkpoint import save_state, load_state
+
+    config = experiment_config(Config())
+    config.start_hour = 0.
+    config.logistics.drone_spare_initial_soc = .1
+    sim = Simulation(config)
+    for rating in (30., 80., 15.):
+        world = sim.logistics
+        for key in world.base_battery_ids:
+            world.inventory.items[key].max_discharge_w = rating
+        expected = rating * len(world.base_battery_ids)
+        assert world.storage_power('discharge') == expected
+        before = sim.base.battery
+        sim.step()
+        assert sim.base.solar_power == 0.
+        assert before - sim.base.battery == pytest.approx(expected)
+        balanced(sim)
+        if rating == 30.:
+            path = tmp_path / 'discharge.atsstate'
+            save_state(path, sim)
+            sim = load_state(path).simulation
+
+
 def test_installing_empty_base_packs_in_flight_preserves_world_jobs_and_charge():
     s=world();s.run(25);w=s.logistics
     before=s.report();terrain=s.terrain.height.copy();time=s.time

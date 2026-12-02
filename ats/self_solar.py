@@ -310,9 +310,8 @@ class SelfSolarArray:
     def request_deploy(self):self.mode='DEPLOY'
 
     def audit(self,world):
-        from .site_ground import rectangle_polygon,polygons_overlap,marine_mask
+        from .site_ground import rectangle_polygon,polygons_overlap,marine_mask,rectangle_patch
         t=world.sim.terrain;b=world.sim.base;site=world.sim.shared_site
-        excavator=tuple(tuple(e.position) for e in world.excavators)
         batteries=world.battery_platforms
         deployed_batteries=tuple(id for id,c in batteries.carriers.items() if c.state!='STOWED' or c.mode!='PACK') if batteries and not batteries.route_preview else ()
         p=self.settings
@@ -324,7 +323,7 @@ class SelfSolarArray:
         # Own rigid geometry is unchanged by distant digging. Keep the exact
         # contour test out of that hot path; moving machinery and ground below
         # the wings are still checked whenever their relevant state changes.
-        if getattr(self,'_own_geometry_key',None)!=geometry_key or not hasattr(self,'_support_indices'):
+        if getattr(self,'_own_geometry_key',None)!=geometry_key or not hasattr(self,'_support_field_cache'):
             self._spaces=spaces={q.id:_rect(b.layout_spec,self.module(world,q),b.position) for q in self.sections}
             self._contours=contours={q.id:_polygon(b.layout_spec,self.module(world,q),b.position) for q in self.sections}
             bodies=[(a['id'],r) for a,r in zip(b.layout_spec['platforms'],platform_polygons(b.layout_spec,b.position))]
@@ -337,30 +336,73 @@ class SelfSolarArray:
             cells=np.clip(points/t.cell,0,t.height.shape[0]-1).astype(int)
             self._support_indices=(cells[:,1]*t.height.shape[0]+cells[:,0]).reshape(len(self.sections),4+2*p['leaf_pairs'])
             self._support_ground={}
+            bounds=(min(r[0] for r in spaces.values()),min(r[1] for r in spaces.values()),
+                max(r[0]+r[2] for r in spaces.values()),max(r[1]+r[3] for r in spaces.values())) if spaces else None
+            patches=[rectangle_patch(t,rect) for rect in spaces.values()]
+            field_patch=None
+            if len(patches)>1 and all(patch is not None for patch in patches):
+                rows=slice(min(row.start for row,_ in patches),max(row.stop for row,_ in patches))
+                cols=slice(min(col.start for _,col in patches),max(col.stop for _,col in patches))
+                # Compact fields share one local read. Sparse layouts keep
+                # their individual inspections to bound both memory and work.
+                covered=sum((row.stop-row.start)*(col.stop-col.start) for row,col in patches)
+                if (rows.stop-rows.start)*(cols.stop-cols.start)<=4*covered:
+                    field_patch=(rows,cols)
+            self._support_field_cache=dict(bounds=bounds,patch=field_patch)
         spaces,contours=self._spaces,self._contours
-        bounds=(min(r[0] for r in spaces.values()),min(r[1] for r in spaces.values()),
-            max(r[0]+r[2] for r in spaces.values()),max(r[1]+r[3] for r in spaces.values())) if spaces else None
+        field=self._support_field_cache
+        bounds=field['bounds']
         actors=site.ground_token(getattr(t,'owner_id',None),bounds) if site and bounds else ()
+        r=world.config.support_half_width_m+.3
+        def near(x,y,radius):
+            return bounds and x+radius>=bounds[0] and x-radius<=bounds[2] and y+radius>=bounds[1] and y-radius<=bounds[3]
+        excavator=tuple((e.position[0],e.position[1],r) for e in world.excavators if near(*e.position[:2],r))
+        fleet=getattr(getattr(t,'_site_owner',None),'conventional',None)
+        civil=()
+        if fleet is not None:
+            x,y=fleet.base_position[:2]
+            camp=((x,y,4.),) if near(x,y,4.) else ()
+            civil=camp+tuple((m.position[0],m.position[1],m.radius+.3) for m in fleet.machines if near(*m.position[:2],m.radius+.3))
+        reserved=getattr(t,'_conventional_mask',None) if site else None
+        obstacles=(actors,excavator,civil,id(reserved))
         marine=marine_mask(t);soil=t.soil
         bearing=tuple(m.bearing_kpa for m in soil.profile.materials) if soil is not None else (b.layout_spec['parameters']['bearing_capacity_kpa'],)
         from .canal_station import forecast_exclusion
         work=forecast_exclusion(t)
-        stamp=('robot_fleet_v1',id(t.height),t.revision,id(work),id(soil),getattr(soil,'revision',None),bearing,geometry_key,actors,excavator,
+        stamp=(id(t.height),t.revision,id(work),id(soil),getattr(soil,'revision',None),bearing,geometry_key,obstacles,
             id(marine),id(t.design_work),id(t.dump_mask),id(t.protected))
         if getattr(self,'_audit_stamp',None)==stamp:return
-        self._audit_stamp=stamp;self.invalid_sections=[]
         values=np.array(bearing)[soil.surface_ids(self._support_indices.ravel())].reshape(self._support_indices.shape) if soil is not None else np.full(self._support_indices.shape,bearing[0])
-        excavator_polygons=[]
-        for e in world.excavators:
-            r=world.config.support_half_width_m+.3;excavator_polygons.append(rectangle_polygon((e.position[0]-r,e.position[1]-r,2*r,2*r)))
+        patch=field['patch'];changed_inputs=None
+        if patch is not None:
+            from .canal_station import work_exclusion
+            blocked=work_exclusion(t,patch=patch)|t.dump_mask[patch]|marine[patch]
+            if t.protected is not None:blocked|=t.protected[patch]
+            if reserved is not None:blocked|=reserved[patch]
+            inputs=(t.height[patch],blocked,values)
+            previous=field.get('inputs')
+            if previous is None or not all(np.array_equal(a,b) for a,b in zip(previous,inputs)):
+                changed_inputs=inputs
+            elif field.get('obstacles')==obstacles:
+                self._audit_stamp=stamp
+                return
+        if field.get('civil')!=civil:
+            # footprint_safe also considers the diesel fleet on a single site.
+            self._support_ground.clear()
+        invalid_sections=[]
+        excavator_polygons=[rectangle_polygon((x-radius,y-radius,2*radius,2*radius)) for x,y,radius in excavator]
         for q,bearings in zip(self.sections,values):
             rect=spaces[q.id];q.rect=rect
             safe=self._ground_safe(world,q,marine,bearings)
             if safe and site:safe=not site.ground_occupied(getattr(t,'owner_id',None),rect)
             if safe:safe=self._own_clear[q.id] and not any(polygons_overlap(contours[q.id],polygon) for polygon in excavator_polygons)
-            if not safe:self.invalid_sections.append(q.id)
+            if not safe:invalid_sections.append(q.id)
+        self.invalid_sections=invalid_sections
+        field.update(obstacles=obstacles,civil=civil)
+        if changed_inputs is not None:field['inputs']=tuple(a.copy() for a in changed_inputs)
         self.issue=('SELF_SOLAR_BLOCKED: '+', '.join(self.invalid_sections)+'; панели закреплены, перемещение остановлено') if self.invalid_sections else ''
         world.solar_site_issue=self.issue
+        self._audit_stamp=stamp
 
     def _ground_safe(self,world,q,marine,bearings):
         from .site_ground import rectangle_patch,footprint_safe

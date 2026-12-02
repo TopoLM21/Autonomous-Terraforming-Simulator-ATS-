@@ -251,3 +251,38 @@ def test_inventory_refresh_does_not_walk_archive_and_dialog_is_reused():
     view.close();assert not view.timer.isActive()
     w.show_logistics();assert w.logistics_window is view and view.timer.isActive()
     view.close();w.close();app.processEvents()
+
+
+def test_plan_landing_check_waits_for_a_request_and_an_empty_fleet(monkeypatch):
+    from time import perf_counter
+    from unittest.mock import Mock
+    from PySide6 import QtWidgets
+    import ats.gui as gui
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    w = gui.MainWindow(Config())
+    w.timer.stop()
+    try:
+        # Exercise the UI pause decision with controlled snapshots between steps.
+        monkeypatch.setattr(w.sim, 'step', lambda: None)
+        ready = Mock(wraps=gui._ready_to_edit_plan)
+        monkeypatch.setattr(gui, '_ready_to_edit_plan', ready)
+        w.running = True
+
+        def frame():
+            w.credit = 1
+            w.last_wall = perf_counter()
+            w.on_frame()
+            w.timer.stop()
+
+        frame()
+        ready.assert_not_called()
+        w.sim.request_landing()
+        w.sim.drone.cargo = 1.
+        frame()
+        assert w.running and ready.called
+        w.sim.drone.cargo = 0.
+        frame()
+        assert not w.running and 'Флот приземлён' in w.plan_editor.info.text()
+    finally:
+        w.close(); app.processEvents()

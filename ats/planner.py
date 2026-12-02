@@ -16,6 +16,12 @@ class Trip:
     volume: float | None = None
 
 
+@dataclass
+class EnergyCheck:
+    """Whether more charge could change the result of this dispatch attempt."""
+    limited: bool = False
+
+
 class Planner:
     def __init__(self, config):
         self.config = config
@@ -45,36 +51,29 @@ class Planner:
             joules += empty*d.flight_factor*(self.config.fleet.emergency_landing_seconds+2*self.config.fleet.detour_distance/d.empty_speed)
         return joules*d.budget_margin
 
-    def choose(self, terrain, base, drone=None, reserved=(), home=None, reserved_dump=(), incoming_fill=0.0, battery=None, start=None):
+    def choose(self, terrain, base, drone=None, reserved=(), home=None, reserved_dump=(), incoming_fill=0.0, battery=None, start=None, energy_check=None):
         d = drone.config if drone is not None else self.config.drone
         charge = (drone.battery if drone is not None else d.battery) if battery is None else battery
         fill_mass = max(0, terrain.remaining_fill*self.config.terrain.density-incoming_fill)
         if terrain.soil is not None:fill_mass=max(0,terrain.remaining_fill-incoming_fill)
         fill_point = terrain.fill_location(reserved_dump, self.config.fleet.separation) if fill_mass > 1e-8 else None
         sources = ["stockpile", "cut"] if fill_point is not None else ["cut"]
+        reserved=tuple(reserved)
         for source in sources:
-            result = self._choose_source(terrain, base, drone, source, reserved, home, reserved_dump, fill_point, fill_mass, charge, start)
+            result = self._choose_source(terrain, base, drone, source, reserved, home, reserved_dump, fill_point, fill_mass, charge, start, energy_check)
             if result is not None:
                 return result
         return None
 
-    def _choose_source(self, terrain, base, drone, source, reserved, home, reserved_dump, fill_point, fill_mass, charge, start):
+    def _choose_source(self, terrain, base, drone, source, reserved, home, reserved_dump, fill_point, fill_mass, charge, start, energy_check):
         d, t = (drone.config if drone is not None else self.config.drone), self.config.terrain
         local=(terrain.front is not None or getattr(terrain,'shared_site',None) is not None) and source=='cut'
-        if local:
-            candidates=terrain.source_indices(source)
+        candidates=terrain.source_indices(source)
+        if len(reserved) and len(candidates):
             xx,yy=terrain.x.ravel()[candidates],terrain.y.ravel()[candidates]
             useful=np.ones(len(candidates),dtype=bool)
             for point in reserved:useful &= (xx-point[0])**2+(yy-point[1])**2>=self.config.fleet.separation**2
             candidates=candidates[useful]
-        else:
-            excess = terrain.source_excess(source)
-            if source=='cut' and getattr(terrain,'_conventional_mask',None) is not None:
-                from .conventional_integration import cut_exclusion
-                excess[cut_exclusion(terrain)]=0
-            for point in reserved:
-                excess[(terrain.x-point[0])**2+(terrain.y-point[1])**2 < self.config.fleet.separation**2] = 0
-            candidates = np.flatnonzero(excess.ravel() > 1e-12)
         if not len(candidates):
             return None
         # First shortlist useful cells, then score actual grabber footprint volume.
@@ -84,7 +83,8 @@ class Planner:
             # Sample the nearest useful footprints, rather than deepest far cells.
             order=np.argsort(distance,kind='stable')[:32]
         else:
-            heights = excess.ravel()[candidates]
+            surface=terrain.reference if source=='stockpile' else terrain.target
+            heights=terrain.height.ravel()[candidates]-surface.ravel()[candidates]
             order = np.argsort(-heights, kind="stable")[:32]
         best = None
         shared=local and getattr(terrain,'shared_site',None) is not None
@@ -149,6 +149,7 @@ class Planner:
                         if reduced_load is not None:load=reduced_load;mass=load.mass
                         break
                 else:
+                    if energy_check is not None:energy_check.limited=True
                     continue
             # Energy includes actual start, loaded haul and the return reserve.
             score = mass/energy

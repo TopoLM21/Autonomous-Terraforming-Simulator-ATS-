@@ -98,25 +98,30 @@ class BatteryService:
 
     def charging(self):
         w=self.world;inv=w.inventory;c=w.config
-        eligible={}
-        for b in self.modules():
-            if b.reserved_by or b.soc>=1-1e-12:continue
+        modules=self.modules()
+        eligible=[]
+        for b in modules:
+            if b.location not in (L.BASE_STORAGE,L.BASE_CHARGER) or b.reserved_by or b.soc>=1-1e-12:continue
             if w.battery_platforms and b.id in w.battery_platforms.returns:continue
             if w.battery_platforms and not w.battery_platforms.service_ready(module_id=b.id):continue
-            if b.location in (L.BASE_STORAGE,L.BASE_CHARGER):eligible[b.id]=b
-        for id in list(self.queue):
-            if id not in eligible:self.queue.remove(id)
-        for id in eligible:
-            if id not in self.queue:self.queue.append(id)
+            eligible.append(b.id)
+        # Keep FIFO across newly freed/filled ports. Set membership avoids
+        # comparing every charging module with the entire queue each second.
+        eligible_ids=set(eligible)
+        queued=set(self.queue)
+        self.queue[:]=[id for id in self.queue if id in eligible_ids]
+        self.queue.extend(id for id in eligible if id not in queued)
         self.ports=list(self.queue) if c.individual_chargers else self.queue[:c.charger_ports]
         if c.individual_chargers and any(id not in self.slots for id in self.ports):
             raise ValueError('Battery has no assigned physical charging slot')
         self._charge_before={id:inv.items[id].charged_energy for id in self.ports}
         self._module_power={}
         for slot in self.slots.values():slot.input_power_w=0.
-        for b in self.modules():
-            if b.location==L.BASE_CHARGER and b.id not in self.ports:
+        connected=eligible_ids if c.individual_chargers else set(self.ports)
+        for b in modules:
+            if b.location==L.BASE_CHARGER and b.id not in connected:
                 b.location=L.BASE_STORAGE;b.state='QUEUED_FOR_CHARGE'
+        if not self.ports:return []
         consumers=[]
         budgets={}
         if w.battery_platforms:
@@ -126,12 +131,12 @@ class BatteryService:
                 if d.docked and d.charge_requested and d.serial not in self.drone_swaps:
                     id=p.dock_carrier(d.slot)
                     if id in budgets:budgets[id]-=min(w.sim.base.config.charge_power,sum(inv.items[key].max_charge_w for key in d.battery_ids))
+        adapters=getattr(self,'_adapters',None)
+        if adapters is None:self._adapters=adapters={}
         for id in self.ports:
             b=inv.items[id]
             if b.location!=L.DRONE_MOUNT:b.location=L.BASE_CHARGER
             b.state='CHARGING'
-            adapters=getattr(self,'_adapters',None)
-            if adapters is None:self._adapters=adapters={}
             port=adapters.get(id)
             if port is None or port.pack is not b:adapters[id]=port=ChargePort(b)
             port.config.battery=b.capacity_j
@@ -141,7 +146,7 @@ class BatteryService:
             consumers.append((port,power))
         return consumers
 
-    def after_charging(self):
+    def after_charging(self,*,update_slots=True):
         w=self.world
         self._module_power={id:max(0.,w.inventory.items[id].charged_energy-before)/w.sim.base.config.charge_efficiency
                             for id,before in self._charge_before.items()}
@@ -149,7 +154,7 @@ class BatteryService:
             if b.state=='CHARGING' and b.soc>=1-1e-12:
                 b.state='INSTALLED' if b.location==L.DRONE_MOUNT else 'STORED_READY'
                 if b.location==L.BASE_CHARGER:b.location=L.BASE_STORAGE
-        self.update_slot_states()
+        if update_slots:self.update_slot_states()
 
     def update_slot_states(self):
         w=self.world

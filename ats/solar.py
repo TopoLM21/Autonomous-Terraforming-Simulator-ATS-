@@ -1,5 +1,6 @@
 """Clear-sky geometric estimate for horizontal panels, in local solar time."""
 from dataclasses import dataclass
+from functools import lru_cache
 import math
 
 
@@ -13,6 +14,7 @@ class Sunlight:
     sunset_hour: float | None
 
 
+@lru_cache(maxsize=128)
 def sunlight(latitude_deg, day_of_year, hour, peak_irradiance=1000.0):
     """365-day seasonal cycle; noon is 12:00, without weather or air-mass model.
 

@@ -562,6 +562,7 @@ class Logistics:
         for pack in retained:pack.energy_j=retained_energy*pack.capacity_j/retained_capacity
         self.inventory.items=items
         self.base_battery_ids=[pack.id for pack in [*retained,*added]]
+        self._step_discharge_w=None
         self._base_battery_serial=serial
         self.imported_mass_kg+=sum(pack.mass_kg for pack in added)
         self.exported_mass_kg+=sum(pack.mass_kg for pack in removed)
@@ -618,8 +619,9 @@ class Logistics:
         return self._mobile_items
 
     def update_base_mass(self):
+        mobile=self.mobile_items()
         self.sim.base.config.mass=self.sim.base.config.equipment.mass+sum(
-            o.gross_mass for o in self.mobile_items()
+            o.gross_mass for o in mobile
             if o.holder_id=='base' and (o.location in (L.BASE_STORAGE,L.BASE_CHARGER) or isinstance(o,ChargingSlot)))
         array=getattr(self,'solar_array',None)
         if array:
@@ -627,7 +629,7 @@ class Logistics:
             crane=array.crane_supported()
             self.sim.base.config.mass+=sum(self.inventory.items[id].mass_kg for id in array.support_ids if self.inventory.items[id].holder_id=='base' or id in crane)
         if self.battery_platforms:
-            self.sim.base.config.mass+=sum(o.mass_kg for o in self.inventory.items.values() if o.kind=='BATTERY_PLATFORM_HARDWARE')
+            self.sim.base.config.mass+=sum(o.mass_kg for o in mobile if o.kind=='BATTERY_PLATFORM_HARDWARE')
             self.sim.base.config.mass+=sum(o.mass_kg for o in self.inventory.select(BatteryModule) if o.location==L.IN_TRANSFER and o.holder_id.startswith('station_transfer_'))
 
     def _tool_mass(self, d, tool_mass):
@@ -1105,9 +1107,9 @@ class Logistics:
 
     def direct_trip(self, d, preview=None):
         actor=preview if preview is not None else d
-        trip=self.sim._choose_trip(actor)
+        trip,needs_charge=self.sim._trip_or_needs_charge(actor)
         if trip is None:
-            if self.sim._choose_trip(actor,battery=actor.config.battery) is not None:
+            if needs_charge:
                 self.sim._request_charge(d,'недостаточно энергии на грейферный рейс с резервом')
                 if d.docked:d.state=DS.CHARGING
                 else:self.sim._enqueue(d)
@@ -1401,6 +1403,16 @@ class Logistics:
                 mounted.add(id)
 
     def step(self):
+        # Simultaneous platform actuators share one installed battery bank.
+        # Its nameplate is fixed during the synchronous physics step. Charge,
+        # reservations and converter limits are still read for each request.
+        self._step_discharge_w=sum(self.inventory.items[key].max_discharge_w for key in self.base_battery_ids)
+        try:
+            self._step()
+        finally:
+            self._step_discharge_w=None
+
+    def _step(self):
         s=self.sim
         self.wait_reasons.clear()
         self.wait_reason=''
@@ -1488,7 +1500,9 @@ class Logistics:
             if not getattr(self,'regional_folded',False) and not self.field_ready and s.base.config.panel_area>20:
                 try:self.plan_solar_field()
                 except ValueError as error:s.block(str(error))
-        self.battery_service.after_charging()
+        # Close charged packs now so dispatch can use them. Swap/transport
+        # may move them this tick; sync_batteries publishes the final slots.
+        self.battery_service.after_charging(update_slots=False)
         self.try_lift()
         if self.group is None and s.base.destination is None and s.relocation_pending is None:self.generate_jobs()
         if self.group is None and not self._base_moving_step and s.base.destination is None and s.relocation_pending is None:self.service_tools()
@@ -1567,7 +1581,10 @@ class Logistics:
         self.archived_jobs.extend(removed);self.jobs[:]=[j for j in self.jobs if id(j) not in keys]
 
     def storage_power(self,mode):
-        rating=sum(getattr(self.inventory.items[id],f'max_{mode}_w') for id in self.base_battery_ids)
+        rating=getattr(self,'_step_discharge_w',None) if mode=='discharge' else None
+        if rating is None:
+            attribute=f'max_{mode}_w'
+            rating=sum(getattr(self.inventory.items[key],attribute) for key in self.base_battery_ids)
         return min(rating,self.battery_platforms.converter_power_w) if self.battery_platforms else rating
 
     def detect_stall(self):

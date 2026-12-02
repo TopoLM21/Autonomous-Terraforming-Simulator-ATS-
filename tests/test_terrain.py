@@ -47,6 +47,28 @@ def test_closed_edges_and_stable_avalanche():
     assert np.min(t.height) >= 0
 
 
+@pytest.mark.parametrize("slope_model", ["legacy", "materials"])
+def test_uniform_relaxation_checks_live_heights_at_repose_threshold(slope_model):
+    config = Config(slope_model=slope_model)
+    terrain = Terrain(config)
+    # The edit is away from the marked cell, as can happen with direct edits.
+    terrain._relax_dirty[1, 1] = True
+    terrain._dirty_bounds = (1, 2, 1, 2)
+    threshold = terrain.cell * terrain.slope + config.terrain.avalanche_epsilon
+    terrain.height[-1, -1] = np.nextafter(threshold, 0.)
+    before = terrain.height.copy()
+    assert terrain.relax(1) == 0.
+    assert terrain.revision == 0
+    assert terrain._dirty_bounds is None
+    assert not terrain._relax_dirty.any()
+    np.testing.assert_array_equal(terrain.height, before)
+
+    terrain.height[-1, -1] = np.nextafter(threshold, np.inf)
+    assert terrain.relax(1) > 0.
+    assert terrain.revision == 1
+    assert terrain.height[-2, -1] > 0. or terrain.height[-1, -2] > 0.
+
+
 def test_dump_failure_does_not_destroy_cargo_or_edit_terrain():
     t = Terrain(Config())
     before = t.height.copy()

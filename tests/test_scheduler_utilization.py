@@ -34,6 +34,43 @@ def _assert_balanced(sim):
     sim.logistics.inventory.validate()
 
 
+def test_reserved_cut_does_not_retry_dispatch_with_full_battery(monkeypatch):
+    sim=Simulation(experiment_config(Config(),drones=1))
+    drone=sim.drone
+    drone.battery*=.9
+    # Cover the whole cut with other drones' pickup reservations. Releasing
+    # them on the next dispatch must make work available immediately.
+    terrain=sim.terrain
+    cells=terrain.source_indices()
+    reserved=list(zip(terrain.x.ravel()[cells],terrain.y.ravel()[cells]))
+    monkeypatch.setattr(sim,'_reserved_dig',lambda actor:reserved)
+    calls=[];choose=sim.planner.choose
+    def counted(*args,**kwargs):
+        calls.append(1)
+        return choose(*args,**kwargs)
+    monkeypatch.setattr(sim.planner,'choose',counted)
+    assert sim.logistics.direct_trip(drone) is None
+    assert len(calls)==1 and not drone.charge_requested
+    reserved.clear()
+    assert sim.logistics.direct_trip(drone) is not None
+    assert len(calls)==2
+
+
+@pytest.mark.parametrize("source",["cut","stockpile"])
+def test_sparse_source_indices_match_live_height_excess(source):
+    sim=Simulation(experiment_config(Config()))
+    t=sim.terrain
+    mask=t.dump_mask if source=="stockpile" else t.dig_mask
+    floor=t.reference if source=="stockpile" else t.target
+    ids=np.flatnonzero(mask)
+    # Heights can change in either direction under scoops and relaxation.
+    # Stockpile sources include every marked cell with extra material.
+    t.height.ravel()[ids[::2]]=floor.ravel()[ids[::2]]
+    t.height.ravel()[ids[1::2]]=floor.ravel()[ids[1::2]]+.1
+    expected=np.flatnonzero(t.source_excess(source)>1e-12)
+    np.testing.assert_array_equal(t.source_indices(source),expected)
+
+
 def test_charging_carrier_does_not_serialize_ready_diggers_or_cargo():
     config = experiment_config(scenario("medium"), mode="hybrid", drones=4)
     config.logistics.excavator_enabled = False

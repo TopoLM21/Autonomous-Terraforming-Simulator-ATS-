@@ -4,6 +4,7 @@ No values in this module feed simulation power, timing, navigation or soil.
 """
 import math
 import time
+from functools import lru_cache
 import numpy as np
 from PySide6 import QtCore,QtGui,QtWidgets
 import pyqtgraph as pg
@@ -40,6 +41,19 @@ def direction(latitude,day,hour):
 
 
 NEUTRAL_LIGHT=np.array([.35,-.45,.82]);NEUTRAL_LIGHT/=np.linalg.norm(NEUTRAL_LIGHT)
+NEUTRAL_LIGHT.setflags(write=False)
+
+
+@lru_cache(maxsize=16)
+def _quarter_light(latitude, day, quarter):
+    vector = direction(latitude, day, quarter / 4)
+    weight = smooth(0., .25, float(vector[2]))
+    if weight == 0:
+        return NEUTRAL_LIGHT
+    vector = NEUTRAL_LIGHT * (1 - weight) + vector * weight
+    vector /= np.linalg.norm(vector)
+    vector.setflags(write=False)
+    return vector
 
 
 def relief_light(sim,enabled):
@@ -47,11 +61,8 @@ def relief_light(sim,enabled):
     # Quantise MODEL minutes; never replay skipped intervals at high speed.
     absolute=sim.time+sim.config.start_hour*3600;slot=math.floor(absolute/900)
     day=(sim.config.base.start_day_of_year-1+slot//96)%365+1
-    latitude=sim.base.config.latitude_deg;hour=(slot%96)/4
-    vector=direction(latitude,day,hour)
-    weight=smooth(0.,.25,float(vector[2]));vector=NEUTRAL_LIGHT*(1-weight)+vector*weight
-    vector/=np.linalg.norm(vector)
-    return (latitude,day,slot),vector
+    latitude=sim.base.config.latitude_deg
+    return (latitude,day,slot),_quarter_light(latitude,day,slot%96)
 
 
 def land_height_range(reference,sea):
@@ -127,18 +138,27 @@ def initialize(host):
 def lighting(host):
     if not hasattr(host,'night_overlay'):return
     s=host.sim;side=s.terrain.height.shape[0]*s.terrain.cell
-    if host.night_overlay.rect()!=QtCore.QRectF(0,0,side,side):host.night_overlay.setRect(0,0,side,side)
-    elevation,night,warm=sky(s.base.config.latitude_deg,s.day_of_year,s.hour)
-    host.visual_sun_elevation=elevation;host.visual_night=night
     visible=host.render_mode.currentData()!='off'
-    host.night_overlay.setVisible(visible and host.day_night.isChecked())
-    if host.day_night.isChecked():
+    tint=visible and host.day_night.isChecked()
+    lights=visible and host.drone_lights.isChecked()
+    solar_time=(s.base.config.latitude_deg,s.day_of_year,s.hour) if tint or lights else None
+    key=(solar_time,side,tint,lights)
+    if getattr(host,'_lighting_key',None)==key:return
+    host._lighting_key=key
+    if host.night_overlay.rect()!=QtCore.QRectF(0,0,side,side):host.night_overlay.setRect(0,0,side,side)
+    host.night_overlay.setVisible(tint)
+    if solar_time is None:
+        host.light_halos.setVisible(False);host.light_points.setVisible(False)
+        return
+    elevation,night,warm=sky(*solar_time)
+    host.visual_sun_elevation=elevation;host.visual_night=night
+    if tint:
         a=145*night;b=24*warm;alpha=a+b
         color=((np.array([12,24,52])*a+np.array([244,148,75])*b)/alpha) if alpha else np.zeros(3)
         rgba=(*map(int,color),int(alpha))
         if getattr(host,'_tint_rgba',None)!=rgba:
             host.night_overlay.setBrush(QtGui.QColor(*rgba));host._tint_rgba=rgba
-    show=visible and host.drone_lights.isChecked() and night>.01
+    show=lights and night>.01
     host.light_halos.setVisible(show);host.light_points.setVisible(show)
     if show:
         opacity=round(night,2)
@@ -147,7 +167,6 @@ def lighting(host):
 
 
 def beacons(host):
-    lighting(host)
     if not host.drone_lights.isChecked() or host.visual_night<=.01:return
     p=host.complex_project
     sims=[u.simulation for u in p.units] if p and p.shared_site else [host.sim]

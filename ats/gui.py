@@ -42,6 +42,20 @@ def terrain_view(height, cell, bounds, pixels=512):
     return view,rect,stride
 
 
+def _ready_to_edit_plan(sim, shared):
+    if not all(d.grounded and abs(d.cargo) <= 1e-8 for d in sim.drones):
+        return False
+    logistics = sim.logistics
+    if logistics is None:
+        return True
+    if shared and (logistics.active or logistics.group):
+        return False
+    if any(c.soil_kg != 0 for c in logistics.containers):
+        return False
+    return all(e.bucket_kg == 0 and (shared or e.active_container is None)
+               for e in logistics.excavators)
+
+
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, config, session=None):
         super().__init__()
@@ -1013,8 +1027,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh(True)
 
     def display_style_changed(self):
-        self._last_light_key=None;self.last_revision=-1
-        if hasattr(self,'timer'):self.refresh(True)
+        if hasattr(self,'timer'):
+            self.last_terrain_wall = -float('inf')
+            self.refresh()
 
     def speed_changed(self):
         self.credit=0.;self.last_wall=time.perf_counter();self.reset_performance()
@@ -1048,23 +1063,18 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.running=self._equipment_resume;self._equipment_resume=None
                     self.play.setText("⏸ Pause" if self.running else "▶ Start")
                     if not self.running:self.credit=0;break
-                logistics=self.sim.logistics
-                robot=logistics.excavator if logistics is not None else None
-                robot_ready=(logistics is None or all(e.bucket_kg==0 and e.active_container is None for e in logistics.excavators))
-                if self.sim.landing_requested and logistics is not None:robot_ready=robot_ready and all(c.soil_kg==0 for c in logistics.containers)
                 shared=self.complex_project is not None and self.complex_project.shared_site is not None
-                grounded=(all(d.grounded and abs(d.cargo)<=1e-8 for u in self.complex_project.units for d in u.simulation.drones) if shared else all(d.grounded and abs(d.cargo)<=1e-8 for d in self.sim.drones))
-                if shared:
-                    robot_ready=all(u.simulation.logistics is None or (not u.simulation.logistics.active and not u.simulation.logistics.group and
-                        all(c.soil_kg==0 for c in u.simulation.logistics.containers) and all(e.bucket_kg==0 for e in u.simulation.logistics.excavators)) for u in self.complex_project.units)
                 requested=any(u.simulation.landing_requested for u in self.complex_project.units) if shared else self.sim.landing_requested
                 from .conventional_integration import fleet_for
-                if requested and robot_ready and grounded and fleet_for(self.sim) is None and not (self.complex_project is not None and self.complex_project.transition is not None):
-                    self.running=False;self.credit=0;self.play.setText("▶ Start")
-                    self.plan_editor.info.setText("Флот приземлён. Можно применить нарисованный план.")
-                    break
+                fleet=fleet_for(self.sim)
+                if requested and fleet is None and not (self.complex_project is not None and self.complex_project.transition is not None):
+                    sims=(u.simulation for u in self.complex_project.units) if shared else (self.sim,)
+                    if all(_ready_to_edit_plan(s, shared) for s in sims):
+                        self.running=False;self.credit=0;self.play.setText("▶ Start")
+                        self.plan_editor.info.setText("Флот приземлён. Можно применить нарисованный план.")
+                        break
                 done=not self.complex_project.running if self.complex_project is not None else self.sim.state!=MissionState.RUNNING
-                if fleet_for(self.sim) is not None:done=False
+                if fleet is not None:done=False
                 if done:
                     if self.complex_project is None and self.sim.state==MissionState.COMPLETED and self.landscape is not None and self.config.georeference.get('channel'):
                         self.commit_landscape()
@@ -1072,8 +1082,6 @@ class MainWindow(QtWidgets.QMainWindow):
                     completed=not self.complex_project.blocked if self.complex_project is not None else self.sim.state==MissionState.COMPLETED
                     self.play.setText('Завершено' if completed else 'Заблокировано')
                     break
-        from .map_visuals import lighting
-        lighting(self)
         stamp=time.perf_counter()
         interval=(.2 if self.speed.currentData()>=1000 else .1 if self.speed.currentData()>=200
                   else self.config.display_interval_ms/1000) if self.running else .25
@@ -1146,7 +1154,9 @@ class MainWindow(QtWidgets.QMainWindow):
         now = time.perf_counter()
         view_range=self.view_box.viewRange();view_key=tuple(tuple(p) for p in view_range)
         light_key,light=relief_light(s,self.day_night.isChecked())
-        if force or (t.revision != self.last_revision or view_key!=self._last_view or light_key!=getattr(self,'_last_light_key',None)) and now-self.last_terrain_wall >= self.config.terrain_display_seconds:
+        # Consecutive night quarters share a single immutable light vector.
+        light_changed=light is not getattr(self,'_painted_light',None)
+        if force or (t.revision != self.last_revision or view_key!=self._last_view or light_changed) and now-self.last_terrain_wall >= self.config.terrain_display_seconds:
             if self.render_mode.currentData()=='auto' and self.running:
                 height,rect,stride=terrain_view(t.height,t.cell,view_range)
                 reference,_,_=terrain_view(t.reference,t.cell,view_range)
@@ -1166,7 +1176,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.image.setRect(QtCore.QRectF(*rect))
             self.last_revision = t.revision
             self.last_terrain_wall = now
-            self._last_view=view_key;self._last_light_key=light_key
+            self._last_view=view_key;self._painted_light=light
+        self._last_light_key=light_key
         if force or now-getattr(self,'_profile_wall',0)>=.75:
             self.update_profile();self._profile_wall=now
         dust_key=(id(s.dust),s.time,self.config.dust.concentration_scale)

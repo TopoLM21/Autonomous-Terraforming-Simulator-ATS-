@@ -113,6 +113,28 @@ def test_all_individual_slots_share_a_finite_inverter_limit():
     assert abs(s.report()['energy_error_j'])<1e-4
 
 
+def test_returning_pack_rejoins_end_of_shared_charger_queue():
+    sim = reserve_world(individual_chargers=False, charger_ports=1, drone_spare_initial_soc=1-1e-8)
+    world = sim.logistics
+    service = world.battery_service
+    packs = [pack for pack in service.modules() if '_spare_' in pack.id]
+    first, second, third = packs[:3]
+    assert world.inventory.reserve([first.id], 'delivery')
+
+    sim.step()
+    assert service.ports == [second.id]
+    assert second.energy_j == second.capacity_j
+    assert first.id not in service.queue
+
+    world.inventory.release('delivery')
+    sim.step()
+    assert service.ports == [third.id]
+    assert third.energy_j == third.capacity_j
+    assert service.queue[-1] == first.id
+    assert second.id not in service.queue
+    assert abs(sim.report()['energy_error_j']) < 1e-4
+
+
 @pytest.mark.parametrize('inverter,module_power',[(100000.,6000.),(10000.,2000.)])
 def test_landing_dock_and_individual_slots_have_separate_limited_circuits(inverter,module_power):
     c=experiment_config(Config(),drones=2)
